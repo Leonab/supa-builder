@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.turbo/
+.tanstack/
+.env
+.env.local
+.env.*.local
