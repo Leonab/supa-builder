@@ -44,5 +44,9 @@
 
 - [ ] Add keyboard split, focus, zoom, and a follow action. Verify the core
   workflow with optional browser features disabled.
-- [ ] Prototype the HTML-in-Canvas overview and WebMCP pane controls separately.
+- [~] Prototype the HTML-in-Canvas overview and WebMCP pane controls separately.
   Verify the overview falls back to usable DOM and tools respect session access.
+  (DOM version shipped: Overview button → bento grid of live `TerminalTile`
+  attaches, hero 2×2 for the latest shell, View Transitions morph via
+  `view-transition-name: pane-<id>`, Esc/click to return; own panes resume the
+  same session id on zoom-back. Canvas rasterization + WebMCP still open.)

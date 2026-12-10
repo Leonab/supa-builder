@@ -1,6 +1,13 @@
 import { cors } from "@elysiajs/cors";
 import { Elysia } from "elysia";
 import { bearerToken, getAuthUser, getServiceClient } from "./auth";
+import { isAllowedOrigin, SANDBOX_MODE } from "./config";
+import {
+  type Control,
+  canAttach,
+  localControl,
+  sandboxControl,
+} from "./control";
 import { type Attachment, SessionManager } from "./sessions";
 
 const payload = {
@@ -9,33 +16,37 @@ const payload = {
   runtime: "Bun",
 };
 
-const WEB_ORIGIN = /^https?:\/\/(127\.0\.0\.1|localhost):3000$/;
 const sessions = new SessionManager();
 const service = getServiceClient();
 
-// Persist runtime lifecycle changes to terminal_sessions.
+if (SANDBOX_MODE && !service) {
+  throw new Error("SUPABASE_URL and SUPABASE_SECRET_KEY are required");
+}
+
+const control: Control = SANDBOX_MODE
+  ? sandboxControl(service as NonNullable<typeof service>)
+  : localControl(sessions, service);
+
+// Persist runtime lifecycle changes to terminal_sessions (local runner only —
+// sandbox mode writes through the control plane).
 sessions.onFinish = (info) => {
-  if (!service) return;
-  const client = service;
   void (async () => {
-    const { error } = await client
-      .from("terminal_sessions")
+    const { error } = (await service
+      ?.from("terminal_sessions")
       .update({
         status: info.status,
         ended_at: info.endedAt ? new Date(info.endedAt).toISOString() : null,
       })
-      .eq("id", info.id);
+      .eq("id", info.id)) ?? { error: null };
     if (error) console.error("persist finish failed:", error.message);
   })();
 };
 sessions.onVisibility = (info) => {
-  if (!service) return;
-  const client = service;
   void (async () => {
-    const { error } = await client
-      .from("terminal_sessions")
+    const { error } = (await service
+      ?.from("terminal_sessions")
       .update({ visibility: info.visibility })
-      .eq("id", info.id);
+      .eq("id", info.id)) ?? { error: null };
     if (error) console.error("persist visibility failed:", error.message);
   })();
 };
@@ -83,7 +94,7 @@ async function memberWorkspaceIds(userId: string): Promise<Set<string>> {
 const app = new Elysia()
   .use(
     cors({
-      origin: (request) => WEB_ORIGIN.test(request.headers.get("origin") ?? ""),
+      origin: (request) => isAllowedOrigin(request.headers.get("origin") ?? ""),
     }),
   )
   .get("/api/hello", () => payload)
@@ -91,13 +102,7 @@ const app = new Elysia()
     const user = await userFrom(request);
     if (!user) return status(401, { error: "unauthorized" });
     const memberships = await memberWorkspaceIds(user.id);
-    return sessions
-      .list()
-      .filter(
-        (s) =>
-          s.ownerId === user.id ||
-          (s.visibility === "workspace" && memberships.has(s.workspaceId)),
-      );
+    return control.list(user.id, memberships);
   })
   .post("/api/sessions", async ({ request, body, status }) => {
     const user = await userFrom(request);
@@ -112,43 +117,35 @@ const app = new Elysia()
       return status(403, { error: "not a workspace member" });
     }
 
-    if (!service) return status(503, { error: "supabase not configured" });
-    const session = sessions.create({ ownerId: user.id, workspaceId });
-    const { error } = await service.from("terminal_sessions").insert({
-      id: session.id,
-      workspace_id: workspaceId,
-      owner_id: user.id,
-      title: title ?? "",
-      visibility: "private",
-      status: "running",
-    });
-    if (error) {
-      sessions.end(session.id);
+    try {
+      return await control.create({
+        ownerId: user.id,
+        workspaceId,
+        title,
+      });
+    } catch (err) {
       return status(500, {
-        error: `failed to persist session: ${error.message}`,
+        error: err instanceof Error ? err.message : "create failed",
       });
     }
-    return sessions.info(session);
   })
   .get("/api/sessions/:id", async ({ request, params, status }) => {
     const user = await userFrom(request);
     if (!user) return status(401, { error: "unauthorized" });
-    const session = sessions.session(params.id);
-    if (!session) return status(404, { error: "session not found" });
-    const member = await isWorkspaceMember(session.workspaceId, user.id);
-    if (!sessions.canAttach(session, user.id, member)) {
+    const info = await control.get(params.id);
+    if (!info) return status(404, { error: "session not found" });
+    const member = await isWorkspaceMember(info.workspaceId, user.id);
+    if (!canAttach(info, user.id, member)) {
       return status(403, { error: "forbidden" });
     }
-    return sessions.get(params.id);
+    return info;
   })
   .delete("/api/sessions/:id", async ({ request, params, status }) => {
     const user = await userFrom(request);
     if (!user) return status(401, { error: "unauthorized" });
-    const session = sessions.session(params.id);
-    if (!session || session.ownerId !== user.id) {
+    if (!(await control.end(params.id, user.id))) {
       return status(404, { error: "session not found" });
     }
-    sessions.end(params.id);
     return { ok: true };
   })
   .post(
@@ -162,17 +159,45 @@ const app = new Elysia()
           error: "visibility must be private or workspace",
         });
       }
-      if (!sessions.setVisibility(params.id, user.id, visibility)) {
+      const info = await control.share(params.id, user.id, visibility);
+      if (!info) {
         return status(404, { error: "session not found or not owner" });
       }
-      return sessions.get(params.id);
+      return info;
     },
   )
+  /**
+   * Attach handshake: returns the WebSocket URL for this session's terminal.
+   * Local mode → this backend's /ws endpoint; sandbox mode → the session
+   * sandbox's domain with a signed attach token.
+   */
+  .post("/api/sessions/:id/attach", async ({ request, params, status }) => {
+    const user = await userFrom(request);
+    if (!user) return status(401, { error: "unauthorized" });
+    const info = await control.get(params.id);
+    if (!info) return status(404, { error: "session not found" });
+    const member =
+      info.ownerId === user.id
+        ? true
+        : await isWorkspaceMember(info.workspaceId, user.id);
+    const bearer = bearerToken(request) ?? "";
+    let url: string | null;
+    try {
+      url = await control.attachUrl(info, user.id, member, bearer);
+    } catch (err) {
+      console.error("attach failed:", err);
+      return status(502, { error: "session runtime unavailable" });
+    }
+    if (!url) return status(403, { error: "forbidden" });
+    return { url };
+  })
+  // Local-mode terminal socket. In sandbox mode browsers connect to the
+  // session's sandbox domain instead; this stays for `bun dev`.
   .ws("/ws/sessions/:id", {
     async open(ws) {
       const data = ws.data as WsData;
       const origin = data.headers?.origin;
-      if (origin && !WEB_ORIGIN.test(origin)) {
+      if (origin && !isAllowedOrigin(origin)) {
         ws.close(1008, "origin not allowed");
         return;
       }
@@ -196,7 +221,7 @@ const app = new Elysia()
         session.ownerId === user.id
           ? true
           : await isWorkspaceMember(session.workspaceId, user.id);
-      if (!sessions.canAttach(session, user.id, member)) {
+      if (!canAttach(session, user.id, member)) {
         ws.send(JSON.stringify({ type: "status", status: "forbidden" }));
         ws.close(1008, "forbidden");
         return;
@@ -215,13 +240,19 @@ const app = new Elysia()
     },
     message(ws, raw) {
       const attachment = attachmentOf(ws.data);
-      if (!attachment || typeof raw !== "object" || raw === null) return;
-      const msg = raw as {
-        type?: string;
-        data?: string;
-        cols?: number;
-        rows?: number;
-      };
+      if (!attachment) return;
+      let msg: { type?: string; data?: string; cols?: number; rows?: number };
+      if (typeof raw === "object" && raw !== null) {
+        msg = raw as typeof msg;
+      } else {
+        try {
+          msg = JSON.parse(
+            typeof raw === "string" ? raw : Buffer.from(raw).toString(),
+          );
+        } catch {
+          return;
+        }
+      }
 
       const id = ws.data.params.id;
       if (msg.type === "input" && typeof msg.data === "string") {

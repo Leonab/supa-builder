@@ -5,7 +5,8 @@ const endpoint = "/api/hello";
 
 const getApiResponse = createServerFn({ method: "GET" }).handler(async () => {
   try {
-    const response = await fetch(`http://127.0.0.1:3001${endpoint}`, {
+    const api = process.env.API_INTERNAL_URL ?? "http://127.0.0.1:3001";
+    const response = await fetch(`${api}${endpoint}`, {
       signal: AbortSignal.timeout(5_000),
     });
     if (!response.ok) return null;

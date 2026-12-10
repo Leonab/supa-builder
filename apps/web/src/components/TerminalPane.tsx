@@ -2,10 +2,7 @@ import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { getSupabaseBrowserClient } from "../lib/supabase";
-
-const API = "http://127.0.0.1:3001";
-const WS = "ws://127.0.0.1:3001";
+import { API_URL as API, accessToken, attachSessionUrl } from "../lib/api";
 
 type SessionStatus = "idle" | "connecting" | "running" | "ended" | "expired";
 type Role = "driver" | "spectator";
@@ -40,19 +37,20 @@ interface Props {
   workspaceId?: string;
   /** Spectate mode: attach to an existing shared session. */
   attachTo?: string;
+  /** Resume mode: reattach to a session I own (keeps owner controls). */
+  resumeId?: string;
+  /** Reports the live session id up (for layout persistence / overview). */
+  onSessionId?: (id: string | null) => void;
   /** Called when the user wants to stop watching (spectate mode). */
   onDetach?: () => void;
-}
-
-async function accessToken(): Promise<string | null> {
-  const { data } = await getSupabaseBrowserClient().auth.getSession();
-  return data.session?.access_token ?? null;
 }
 
 export function TerminalPane({
   label,
   workspaceId,
   attachTo,
+  resumeId,
+  onSessionId,
   onDetach,
 }: Props) {
   const hostRef = useRef<HTMLDivElement>(null);
@@ -61,7 +59,9 @@ export function TerminalPane({
   const roleRef = useRef<Role | null>(null);
   const autoStartedRef = useRef(false);
 
-  const [sessionId, setSessionId] = useState<string | null>(attachTo ?? null);
+  const [sessionId, setSessionId] = useState<string | null>(
+    attachTo ?? resumeId ?? null,
+  );
   const [nonce, setNonce] = useState(0);
   const [role, setRole] = useState<Role | null>(null);
   const [status, setStatus] = useState<SessionStatus>("idle");
@@ -96,8 +96,12 @@ export function TerminalPane({
   useEffect(() => {
     if (autoStartedRef.current) return;
     autoStartedRef.current = true;
-    if (!attachTo) void createSession();
-  }, [attachTo, createSession]);
+    if (!attachTo && !resumeId) void createSession();
+  }, [attachTo, resumeId, createSession]);
+
+  useEffect(() => {
+    onSessionId?.(sessionId);
+  }, [sessionId, onSessionId]);
 
   useEffect(() => {
     void nonce; // bumping nonce forces a reattach to the same session
@@ -132,10 +136,13 @@ export function TerminalPane({
 
     void (async () => {
       const token = await accessToken();
+      const url = token ? await attachSessionUrl(sessionId, token) : null;
       if (disposed) return;
-      ws = new WebSocket(
-        `${WS}/ws/sessions/${sessionId}?token=${encodeURIComponent(token ?? "")}`,
-      );
+      if (!url) {
+        setStatus("ended");
+        return;
+      }
+      ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       roleRef.current = null;

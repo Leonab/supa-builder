@@ -1,67 +1,52 @@
 # Deploying suparex to Vercel
 
-Source: Vercel docs (TanStack Start, Services, Functions/WebSockets, Sandbox SDK),
-2026-12-10. This doc is the deployment plan; update it as decisions land.
+Source: Vercel docs (TanStack Start, Services, Functions/WebSockets, Sandbox SDK)
++ SDK source, 2026-12-10. Decision: **in-sandbox terminal server** — each
+session is a Vercel Sandbox microVM running `docker/terminal-server.ts`.
 
 ## What fits where
 
-| Component | Target | Notes |
+| Component | Target | Status |
 | --- | --- | --- |
-| `apps/web` (TanStack Start + React 19 + Tailwind 4) | Vercel project, auto-detected | Add the `nitro` Vite plugin (`bun add nitro`, `nitro()` in `vite.config.ts`). Vercel Functions + Fluid compute by default. |
-| `apps/backend` HTTP API (Elysia: session CRUD, auth, sharing) | Same project, second Vercel Service on the Bun runtime | Stateless already — all durable data is in Postgres. Elysia is a supported backend framework. |
-| Terminal data plane (WS fan-out, replay buffer, driver election, PTY) | **Runs inside Vercel Sandbox microVMs**, one per session | See "Terminal plane" below. Cannot run in a Vercel Function (see "Why not"). |
-| Session runner (`docker run suparex-runner`) | Replaced by Vercel Sandbox | Each session = one sandbox created from our runner image via Vercel Container Registry, or the universal image + `writeFiles`/clone. |
-| Supabase (auth, Postgres, Realtime presence) | Hosted Supabase project | Marketplace integration or manual; same `@supabase/ssr` flow. Push `supabase/migrations` to the hosted project. |
+| `apps/web` (TanStack Start + React 19 + Tailwind 4) | Vercel project, `web` service | Done: `nitro` plugin added, Nitro `.output` builds |
+| `apps/backend` HTTP API (Elysia) | Same project, `api` service, Bun runtime (`bunVersion: 1.4.x`, entrypoint `src/server.ts`) | Done: control plane refactored |
+| Terminal data plane (WS fan-out, replay, driver election, PTY) | Inside each session's sandbox via `docker/terminal-server.ts` on `sandbox.domain(3100)` | Done: implemented + verified in local Docker |
+| Session runner (`docker run -it`) | `docker/` image pushed to Vercel Container Registry; sandbox starts `bun /opt/suparex/terminal-server.ts` | Image builds; VCR push pending |
+| Supabase | Hosted project (Marketplace or manual) | Pending: `supabase db push` + env vars |
 
-## Why not Functions for the terminal plane
+## Why Functions can't host the terminal plane
 
-- Function max duration: 300s (Hobby), 800s (Pro), 1800s extended beta — every
-  WebSocket is killed when the function hits it. Terminal sessions must outlive
-  that.
-- No Docker daemon in Functions — `Bun.spawn(["docker", "run", "-it", ...])`
-  cannot run there.
-- Session state (replay buffer, attachments, driver election, idle timers) is
-  in-memory in `SessionManager`. Reconnects can land on a different function
-  instance, so this state would have to move to Redis and the whole fan-out
-  rebuilt — strictly worse than keeping it next to the PTY.
+- Function max duration (300s Hobby / 800s Pro) kills every WebSocket on it.
+- No Docker daemon in Functions.
+- `SessionManager` keeps replay/attachments/driver state in memory; reconnects
+  can hit a different instance. Moving the terminal server into the sandbox
+  keeps that state next to the PTY it serves.
 
-## Terminal plane: run the terminal server inside the sandbox
+## How it works now
 
-Keep today's architecture, change where it runs:
+1. `POST /api/sessions` → row in `terminal_sessions`, then
+   `Sandbox.create({ name: suparex-<id>, ports: [3100], timeout: 1h, persistent })`
+   + detached `bun /opt/suparex/terminal-server.ts` (via `sandbox-api.ts`).
+2. `POST /api/sessions/:id/attach` → authz → `GET /v2/sandboxes/:name?resume=true`
+   → health-check `https://<subdomain>.vercel.run/health` (starts server if
+   down) → mint HMAC attach token → return `wss://<subdomain>.vercel.run/ws?token=`.
+3. Browser connects to the sandbox domain directly. In-sandbox server: PTY
+   `bash -l`, 256KB replay, owner-only driver election, spectator read-only,
+   15-min idle TTL → process exits (sandbox bills ~idle CPU until its timeout).
+4. Share revoke → `POST /control/visibility` (control-signed token) → server
+   drops non-owner attachments immediately. `DELETE` → `sandbox.delete()`.
 
-1. `POST /api/sessions` (Elysia on Vercel) → `Sandbox.create({ image, ports: [TERM_PORT], timeout: 15 * 60 * 1000, persistent: true })`, then start the
-   terminal server inside the sandbox via `runCommand({ detached: true })`.
-2. The in-sandbox server does exactly what `sessions.ts` does now: spawn a PTY
-   (Bun or node-pty), hold the bounded replay buffer, accept WS attaches, elect
-   the owner as driver, serve spectators read-only, run the 15-min idle timer.
-   When the timer fires it exits; the backend calls `sandbox.stop()`.
-3. Expose the server with `sandbox.domain(TERM_PORT)` → public wss URL. The
-   backend mints a short-lived signed attach token (session id, user id,
-   driver-capable flag) that the in-sandbox server verifies on upgrade. The
-   browser connects directly to the sandbox domain — never through a Function.
-4. Idle/stop: `sandbox.stop()` ends CPU+memory billing. Persistent sandboxes
-   auto-snapshot on stop and resume on next `Sandbox.get()`/`openInteractive()`,
-   which upgrades today's "reattach within 15 minutes" to "resume later".
+Token format (keep in sync between `attach-token.ts` and `terminal-server.ts`):
+`base64url({sid,uid,drv,ctl?,exp}).base64url(hmac-sha256)`.
 
-Spike shortcut: `sandbox.openInteractive()` returns a WS URL + token to a
-controller-hosted PTY — useful to prove the browser↔sandbox loop before the
-in-sandbox server exists, but it has no fan-out, replay, driver election, or
-per-user authz, and the token is a master credential. Not the sharing model.
-
-## vercel.json (project root)
+## vercel.json (root, written)
 
 ```jsonc
 {
+  "bunVersion": "1.4.x",
   "services": {
-    "web": {
-      "root": "apps/web",
-      "bindings": [
-        { "type": "service", "service": "api", "format": "url", "env": "API_INTERNAL_URL" }
-      ]
-    },
-    "api": {
-      "root": "apps/backend"
-    }
+    "web": { "root": "apps/web", "bindings": [ { "type": "service", "service": "api", "format": "url", "env": "API_INTERNAL_URL" } ] },
+    "api": { "root": "apps/backend", "entrypoint": "src/server.ts" }
   },
   "rewrites": [
     { "source": "/api/(.*)", "destination": { "service": "api" } },
@@ -70,54 +55,54 @@ per-user authz, and the token is a master credential. Not the sharing model.
 }
 ```
 
-- Terminal WS traffic goes browser → sandbox domain directly, so no top-level
-  rewrite for `/ws`.
-- Binding gives server-side code a private URL; browser-side code uses the
-  same-origin `/api` path (works in previews too).
+## ⚠️ `@vercel/sandbox` doesn't run on Bun
 
-## Code changes needed
-
-- `apps/web`: add `nitro` + `nitro()` plugin; replace hardcoded
-  `http://127.0.0.1:3001` / `ws://127.0.0.1:3001` with `VITE_API_URL`
-  (default `/api`) and `VITE_WS_BASE`.
-- `apps/backend`: export the Elysia app/`Bun.serve` server for the Bun function
-  runtime instead of unconditional `.listen()`; make `WEB_ORIGIN` env-driven
-  (`VERCEL_URL` + prod domain); replace `Bun.spawn docker run` in
-  `SessionManager.create` with `Sandbox.create` + sandbox-server bootstrap;
-  mint attach tokens.
-- `docker/` runner image → push to Vercel Container Registry (or fold fixture
-  app into a custom sandbox image). Sandbox can also run Docker inside it if we
-  ever need nested containers — not required for the pilot.
-- Move the attach/replay/election logic from `sessions.ts` into a small
-  `terminal-server` package/script shipped inside the runner image.
-- Supabase: hosted project, `supabase db push`, set env vars (below).
+`import { Sandbox }` throws under Bun 1.4.5 (locally and presumably on Vercel's
+Bun runtime): it needs `undici`'s `Dispatcher1Wrapper`, which Bun's vendored
+`undici` lacks even with npm undici installed. `apps/backend/src/sandbox-api.ts`
+is a ~150-line REST client mirroring the SDK's API surface (create/get+cmd/
+delete/routes). If we later want the real SDK, move the control plane to a
+Node-runtime service.
 
 ## Environment variables
 
 | Where | Vars |
 | --- | --- |
 | `web` service | `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `VITE_API_URL=/api` |
-| `api` service | `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `WEB_ORIGIN`, `ATTACH_TOKEN_SECRET` |
-| Sandbox SDK | `VERCEL_OIDC_TOKEN` automatic in deployments; `vercel link` + `vercel env pull` locally |
+| `api` service | `RUNNER_MODE=sandbox`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, `SUPABASE_SECRET_KEY`, `WEB_ORIGIN` (prod domain), `ATTACH_TOKEN_SECRET`, `SANDBOX_RUNNER_IMAGE` (VCR ref), `VERCEL_OIDC_TOKEN` (auto on Vercel) |
+| Local sandbox dev | `vercel link` + `vercel env pull` for `VERCEL_OIDC_TOKEN`, or `VERCEL_TOKEN`/`VERCEL_TEAM_ID`/`VERCEL_PROJECT_ID` |
 
-## Deploy + keep running
+Local dev is unchanged (`RUNNER_MODE` unset → local docker path, `bun dev`).
 
-- Git integration → preview per PR, `main` → production. All services ship
-  atomically (skew protection). Rollback is one click/CLI command.
-- `vercel dev` runs all services locally with bindings injected.
-- Functions: Fluid compute, single region near the Supabase region.
-- Sandboxes: billed on Active CPU + provisioned memory; `stop()` ends charges.
-  Idle auto-snapshot means "keep it running" costs ~nothing between uses.
-  Watch spend via the Sandboxes dashboard / Observability alerts.
-- Health: `/api/hello` works as a readiness check; terminal-server inside the
-  sandbox needs its own liveness (backend polls or sandbox lifecycle webhooks).
+## Before first deploy
 
-## Open decisions
+1. Push runner image to Vercel Container Registry; set `SANDBOX_RUNNER_IMAGE`.
+   Build context: `docker/` (includes `terminal-server.ts`).
+2. Hosted Supabase project + `supabase db push` + env vars; Site URL/redirects
+   for the prod domain. Sandbox region near the Supabase region.
+3. `vercel link`, `vercel env pull`, `vercel` for a preview; verify:
+   sign-in → create session → attach → type → second browser spectates →
+   revoke disconnects → `DELETE` cleans the sandbox.
+4. Watch sandbox spend (Active CPU + provisioned memory; stopped = $0).
 
-1. **Terminal plane**: in-sandbox server (recommended, preserves sharing model)
-   vs. keeping today's backend on an external always-on host (Fly/Railway/VM)
-   with frontend on Vercel — least code change, splits the deployment.
-2. Runner image: custom image in Vercel Container Registry vs. universal image
-   + bootstrap script.
-3. Sandbox session length: 15-min idle TTL (current) vs. longer with
-   `extendTimeout` while attached.
+## Known gaps / open questions
+
+- `GET /api/sessions` in sandbox mode returns `watchers: 0`, `expiresAt: null`
+  (state lives in-sandbox). If the UI needs live counts, poll `/health` or
+  surface through Realtime.
+- Sandbox hard-timeout is 1h (`SANDBOX_TIMEOUT_MS`); attach resumes from the
+  persistent snapshot. Longer sessions need `extend-timeout` calls.
+- Service build settings (install/build commands) may need adjusting on first
+  deploy — Bun preset detection with a workspace `bun.lock` at repo root is
+  unverified.
+- `Elysia().listen()` must be detected as `Bun.serve()` by the preset — verify
+  on first deploy; fallback is exporting `Bun.serve({fetch: app.fetch})`.
+
+## Verified locally
+
+`lint`, `check-types`, `build` clean; backend boots + serves; terminal-server
+in the runner image: health, token auth (wrong session rejected), driver input
+runs (`echo 42`), spectator input ignored, watcher counts, `/control/visibility`
+revocation disconnects immediately, idle TTL exits. **Unverified:** anything
+touching real Vercel (OIDC auth, sandbox create/resume, domain routing, Nitro
+preset, service bindings).
